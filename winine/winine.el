@@ -21,6 +21,7 @@
   :prefix "winine-")
 
 
+(require 'winine-pdf)
 (require 'winine-browser)
 
 ;; Direct3D 12 demos: M-x winine-dx12-triangle, M-x winine-dx12-raytracing

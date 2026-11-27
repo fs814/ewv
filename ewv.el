@@ -21,6 +21,7 @@
   :prefix "ewv-")
 
 
+(require 'ewv-pdf)
 (require 'ewv-browser)
 
 ;; Direct3D 12 demos: M-x ewv-dx12-triangle, M-x ewv-dx12-raytracing

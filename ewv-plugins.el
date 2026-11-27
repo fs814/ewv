@@ -49,6 +49,10 @@
   "Non-nil to install the selection assistant in new browser tabs."
   :type 'boolean)
 
+(defcustom ewv-plugins-portal-keys t
+  "Non-nil to install Portal-style scroll, visual-select, and copy keys."
+  :type 'boolean)
+
 (defcustom ewv-plugins-search-url "https://www.bing.com/search?q="
   "The assistant's Search opens this URL followed by the selected text."
   :type 'string)
@@ -97,9 +101,16 @@ When nil, the password auth-source has for the host of `ewv-plugins-ai-url'."
   (when ewv-plugins-link-hints
     (ewv-native-webview-add-script
      id (ewv-plugins--script "link-hints.js" (list :key ewv-plugins-link-hints-key))))
-  (when ewv-plugins-selection-assistant
+  (when (or ewv-plugins-selection-assistant ewv-plugins-portal-keys)
     (ewv-native-webview-set-on-web-message
-     id (lambda (_source json) (ewv-plugins--on-message id buffer json)))
+     id (lambda (_source json) (ewv-plugins--on-message id buffer json))))
+  (when ewv-plugins-portal-keys
+    (ewv-native-webview-add-script
+     id (ewv-plugins--script
+         "portal-keys.js"
+         (list :token ewv-plugins--token
+               :prefix "ewv"))))
+  (when ewv-plugins-selection-assistant
     (ewv-native-webview-add-script
      id (ewv-plugins--script
          "selection-assistant.js"
@@ -232,7 +243,24 @@ When nil, the password auth-source has for the host of `ewv-plugins-ai-url'."
                               (format "%s" (or .url "")) (format "%s" (or .title "")) .body)))
               ("assistant"
                (when (and (stringp .id) (stringp .text) (buffer-live-p buffer))
-                 (ewv-plugins--ai id .id .kind .text .messages)))))))
+                 (ewv-plugins--ai id .id .kind .text .messages)))
+              ("visual-copy"
+               (when (stringp .text)
+                 (let ((select-enable-clipboard t))
+                   (kill-new .text))
+                 (ewv-native-focus-frame (selected-frame))
+                 (message "Copied %d characters" (length .text))))
+              ("visual-exit"
+               (ewv-native-focus-frame (selected-frame)))
+              ("visual-empty"
+               (ewv-native-focus-frame (selected-frame))
+               (message "No visible text to select"))
+              ("prefix-key"
+               (when (and (stringp .key) (not (string-empty-p .key)))
+                 (ewv-native-focus-frame (selected-frame))
+                 (setq unread-command-events
+                       (append (listify-key-sequence (kbd .key))
+                               unread-command-events))))))))
     (error (message "ewv-plugins: %s" (error-message-string err)))))
 
 (provide 'ewv-plugins)

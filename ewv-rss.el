@@ -22,8 +22,14 @@
 ;; The database has the schema of appine's (<data dir>/db/rss.sqlite), so
 ;; `ewv-rss-data-directory' can point at a copy of an "appine-rss" directory.
 ;;
+;; In the page, the keys of appine's RSS reader on macOS: the keyboard is in
+;; one pane (feeds | articles | content).  h/l or C-h/C-l move between panes;
+;; C-h/C-l at the leftmost/rightmost pane, and C-j/C-k, go to Emacs (window
+;; movement).  j/k: next/prev feed, next/prev article, or scroll the content;
+;; in the feeds h folds a group or goes to its parent, l unfolds it.
+;;
 ;; Keys, in the page and (with the focus in Emacs) in the buffer:
-;;   j/n k/p   next / previous article      s   star
+;;   n/p (j/k in the buffer) next / previous article      s   star
 ;;   u         read / unread                o   open the original in ewv
 ;;   b         open in the default browser  r   fetch all feeds
 ;;   A         mark the whole list read     SPC scroll the article
@@ -533,6 +539,7 @@ Return the number of articles that were new."
 (defun ewv-rss--fetch (feed-url)
   "Download and store FEED-URL, then report to `ewv-rss--feed-finished'."
   (let* ((generation ewv-rss--generation)
+         (max-redirects 10)
          (finished nil)
          (timer nil)
          (buffer nil)
@@ -541,27 +548,54 @@ Return the number of articles that were new."
                      (setq finished t)
                      (when timer (cancel-timer timer))
                      (when (= generation ewv-rss--generation)
-                       (ewv-rss--feed-finished feed-url new error))))))
+                       (ewv-rss--feed-finished feed-url new error)))))
+         (start nil))
+    (setq start
+          (lambda (url redirects)
+            ;; Follow HTTP redirects ourselves instead of letting
+            ;; `url-http-parse-headers' call `url-retrieve-internal' inside
+            ;; the process filter, where a synchronous `open-network-stream'
+            ;; error (such as DNS failure on the redirect target) escapes our
+            ;; `condition-case' and drops into the debugger.
+            (condition-case err
+                (let ((url-max-redirections 0))
+                  (setq buffer
+                        (url-retrieve
+                         url
+                         (lambda (status)
+                           (let ((response (current-buffer))
+                                 (err-info (plist-get status :error))
+                                 (next-url nil)
+                                 (new 0)
+                                 (error nil))
+                             (pcase err-info
+                               (`(error http-redirect-limit ,target)
+                                (cond
+                                 ((>= redirects max-redirects)
+                                  (setq error "Too many redirects"))
+                                 ((not (ewv-rss--http-url target))
+                                  (setq error (format "Unsupported redirect URL: %s" target)))
+                                 (t (setq next-url target))))
+                               (_
+                                (condition-case err
+                                    (if err-info
+                                        (setq error (format "%S" err-info))
+                                      (when (= generation ewv-rss--generation)
+                                        (setq new (ewv-rss--ingest feed-url))))
+                                  (error (setq error (error-message-string err))))))
+                             (when (buffer-live-p response)
+                               (kill-buffer response))
+                             (if (and next-url (not finished)
+                                      (= generation ewv-rss--generation))
+                                 (funcall start next-url (1+ redirects))
+                               (funcall finish new error))))
+                         nil t t))
+                  (when (buffer-live-p buffer)
+                    (with-current-buffer buffer
+                      (setq-local url-max-redirections 0))))
+              (error (funcall finish 0 (error-message-string err))))))
     (cl-incf ewv-rss--active)
-    (condition-case err
-        (setq buffer
-              (url-retrieve
-               feed-url
-               (lambda (status)
-                 (let ((response (current-buffer))
-                       (new 0)
-                       (error nil))
-                   (condition-case err
-                       (if (plist-get status :error)
-                           (setq error (format "%S" (plist-get status :error)))
-                         (when (= generation ewv-rss--generation)
-                           (setq new (ewv-rss--ingest feed-url))))
-                     (error (setq error (error-message-string err))))
-                   (when (buffer-live-p response)
-                     (kill-buffer response))
-                   (funcall finish new error)))
-               nil t t))
-      (error (funcall finish 0 (error-message-string err))))
+    (funcall start feed-url 0)
     (unless finished
       (setq timer
             (run-at-time
@@ -681,7 +715,13 @@ WHERE id = ?" (list id)))
       ("open-external"
        (when-let* ((url (ewv-rss--http-url .url)))
          (browse-url-default-browser url)))
-      ("focus-emacs" (ewv-native-focus-frame (selected-frame))))))
+      ;; KEY: C-h/C-l at the edge pane and C-j/C-k (as in appine's reader)
+      ;; run in Emacs, i.e. its window-movement bindings.
+      ("focus-emacs"
+       (ewv-native-focus-frame (selected-frame))
+       (when (member .key '("C-h" "C-j" "C-k" "C-l"))
+         (setq unread-command-events
+               (append (listify-key-sequence (kbd .key)) unread-command-events)))))))
 
 (defun ewv-rss--on-message (source json)
   "Handle the web message JSON sent by the document at SOURCE."

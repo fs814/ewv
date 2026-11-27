@@ -40,6 +40,9 @@
   .divider { cursor: col-resize; background: transparent; border-left: 1px solid var(--line); }
   .divider:hover, .divider.drag { background: var(--sel); }
   .pane { min-width: 0; display: flex; flex-direction: column; height: 100vh; }
+  /* the pane the keyboard is in (C-h / C-l, h / l move it) */
+  .pane.focused { box-shadow: inset 0 2px 0 var(--accent); }
+  #tree:focus, #list:focus { outline: none; }
   .scroll { flex: 1; overflow-y: auto; min-height: 0; }
 
   /* sidebar */
@@ -101,7 +104,7 @@
       <b>ewv RSS</b>
       <button id="refresh" title="Refresh feeds (r)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2v6h-6"/><path d="M3 12a9 9 0 0 1 15.5-6.3L21 8"/><path d="M3 22v-6h6"/><path d="M21 12a9 9 0 0 1-15.5 6.3L3 16"/></svg></button>
     </header>
-    <div id="tree" class="scroll"></div>
+    <div id="tree" class="scroll" tabindex="-1"></div>
   </div>
   <div class="divider" data-var="--w-side" data-min="150" data-max="400"></div>
   <div id="listpane" class="pane">
@@ -118,7 +121,7 @@
       <button id="extbtn" class="linkbtn" title="Open the article in the default browser (b)">Open in Browser</button>
     </div>
     <iframe id="frame" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer"></iframe>
-    <div id="hint">j/k articles · s star · u read/unread · o original · b browser · r refresh · A all read · Esc back to Emacs</div>
+    <div id="hint">h/l or C-h/C-l panes · j/k move · n/p articles · s star · u read/unread · o original · b browser · r refresh · A all read · Esc back to Emacs</div>
   </div>
 
 <script>
@@ -173,6 +176,7 @@ function renderTree() {
       S.names[n.id] = n.name;
       const row = el('div', 'node ' + n.kind + (n.id === S.node ? ' sel' : ''));
       row.dataset.id = n.id;
+      row.dataset.depth = depth;
       row.style.paddingLeft = (4 + depth * 14) + 'px';
       if (hidden) row.hidden = true;
       const group = n.children && n.children.length > 0;
@@ -206,12 +210,16 @@ function selectNode(id) {
   send({ op: 'select', node: id });
 }
 
+function toggleGroup(name) {
+  if (S.collapsed.has(name)) S.collapsed.delete(name); else S.collapsed.add(name);
+  store.set('ewv-rss-collapsed', [...S.collapsed]);
+  renderTree();
+}
+
 $('tree').addEventListener('click', e => {
   const toggle = e.target.dataset && e.target.dataset.toggle;
   if (toggle !== undefined) {
-    if (S.collapsed.has(toggle)) S.collapsed.delete(toggle); else S.collapsed.add(toggle);
-    store.set('ewv-rss-collapsed', [...S.collapsed]);
-    renderTree();
+    toggleGroup(toggle);
     return;
   }
   const row = e.target.closest('.node');
@@ -368,6 +376,7 @@ $('frame').addEventListener('load', () => {
     }
   }, true);
   doc.addEventListener('keydown', e => onKey(e, true));
+  doc.addEventListener('mousedown', () => setPane('reader'), true);
 });
 
 function toggleStar() {
@@ -400,6 +409,100 @@ $('origbtn').addEventListener('click', openOriginal);
 $('extbtn').addEventListener('click', openExternal);
 $('refresh').addEventListener('click', () => send({ op: 'refresh' }));
 
+// ---------------------------------------------------------------- panes
+// As in appine's RSS reader on macOS: the keyboard is in one of three panes,
+// feeds | articles | content.  C-h / C-l move to the pane on the left /
+// right; at the leftmost / rightmost pane, and always for C-j / C-k, the key
+// goes to Emacs, where its window-movement binding runs.  In the panes:
+//   feeds     j/k next/prev feed, h fold a group or go to its parent,
+//             l unfold a folded group, otherwise go to the articles
+//   articles  j/k next/prev article, h feeds, l content
+//   content   j/k scroll down/up, h/l scroll left/right
+// The pane is remembered while the focus is in Emacs (Esc, C-g, C-x, C-h…)
+// and gets the focus back when the page is focused again.
+const PANES = ['tree', 'list', 'reader'];
+const PANE_BOX = { tree: 'side', list: 'listpane', reader: 'reader' };
+S.pane = 'list';
+
+function setPane(pane, focus) {
+  if (pane === 'reader' && !S.article) pane = 'list';
+  S.pane = pane;
+  for (const p of PANES) $(PANE_BOX[p]).classList.toggle('focused', p === pane);
+  if (focus) focusPane();
+}
+
+function focusPane() {
+  const w = $('frame').contentWindow;
+  if (S.pane === 'reader' && w) w.focus(); else $(S.pane).focus();
+}
+
+function movePane(delta) {
+  const panes = S.article ? PANES : PANES.slice(0, 2);
+  const i = panes.indexOf(S.pane), j = i + delta;
+  if (i < 0 || j < 0 || j >= panes.length) return false;
+  setPane(panes[j], true);
+  return true;
+}
+
+// Give the keyboard to Emacs; KEY (C-h, C-j, C-k, C-l) is then run there.
+const toEmacs = key => send(key ? { op: 'focus-emacs', key } : { op: 'focus-emacs' });
+
+const treeRows = () => [...$('tree').children].filter(r => !r.hidden);
+const treeRow = () => $('tree').querySelector('.node.sel');
+
+function treeStep(delta) {
+  const rows = treeRows();
+  if (rows.length === 0) return;
+  const i = rows.indexOf(treeRow());
+  const j = i < 0 ? 0 : Math.min(rows.length - 1, Math.max(0, i + delta));
+  if (j === i) return;
+  selectNode(rows[j].dataset.id);
+  rows[j].scrollIntoView({ block: 'nearest' });
+}
+
+function treeLeft() {
+  const row = treeRow();
+  if (!row) return;
+  const toggle = row.firstChild.dataset.toggle;
+  if (toggle !== undefined && !S.collapsed.has(toggle)) { toggleGroup(toggle); return; }
+  const rows = treeRows(), depth = +row.dataset.depth;
+  for (let i = rows.indexOf(row) - 1; i >= 0; i--) {
+    if (+rows[i].dataset.depth < depth) {
+      selectNode(rows[i].dataset.id);
+      rows[i].scrollIntoView({ block: 'nearest' });
+      return;
+    }
+  }
+}
+
+function treeRight() {
+  const row = treeRow();
+  const toggle = row && row.firstChild.dataset.toggle;
+  if (toggle !== undefined && S.collapsed.has(toggle)) toggleGroup(toggle);
+  else movePane(1);
+}
+
+function scrollContent(dx, dy) {
+  const w = $('frame').contentWindow;
+  if (w && S.article) w.scrollBy(dx, dy);
+}
+
+const PANE_KEYS = {
+  tree: { j: () => treeStep(1), k: () => treeStep(-1), h: treeLeft, l: treeRight },
+  list: { j: () => step(1), k: () => step(-1), h: () => movePane(-1), l: () => movePane(1) },
+  reader: {
+    j: () => scrollContent(0, 60), k: () => scrollContent(0, -60),
+    h: () => scrollContent(-60, 0), l: () => scrollContent(60, 0),
+  },
+};
+
+$('tree').addEventListener('mousedown', () => setPane('tree'));
+$('list').addEventListener('mousedown', () => setPane('list'));
+// The page got the keyboard back (from Emacs): return it to the last pane.
+window.addEventListener('focus', () => {
+  if (document.activeElement === document.body) focusPane();
+});
+
 // ---------------------------------------------------------------- keys
 const COMMANDS = {
   'next': () => step(1), 'prev': () => step(-1),
@@ -409,15 +512,29 @@ const COMMANDS = {
   'page-down': () => scrollReader(1), 'page-up': () => scrollReader(-1),
 };
 const KEYS = {
-  j: 'next', n: 'next', k: 'prev', p: 'prev', s: 'star', u: 'toggle-read',
+  n: 'next', p: 'prev', s: 'star', u: 'toggle-read',
   o: 'open-original', Enter: 'open-original', b: 'open-external', r: 'refresh', A: 'mark-all-read',
 };
 // Only outside the article: inside it these keep their usual scrolling.
 const OUTER_KEYS = { ArrowDown: 'next', ArrowUp: 'prev', ' ': 'page-down' };
 
 function onKey(e, inArticle) {
+  if (inArticle && S.pane !== 'reader') setPane('reader');
+  if (e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+    const k = e.key.toLowerCase();
+    if (k === 'h' || k === 'l') {
+      e.preventDefault();
+      if (!movePane(k === 'h' ? -1 : 1)) toEmacs('C-' + k);
+    } else if (k === 'j' || k === 'k') {
+      e.preventDefault();
+      toEmacs('C-' + k);
+    }
+    return;
+  }
   if (e.ctrlKey || e.altKey || e.metaKey) return;
-  if (e.key === 'Escape') { send({ op: 'focus-emacs' }); return; }
+  if (e.key === 'Escape') { toEmacs(); return; }
+  const paneKey = !e.shiftKey && PANE_KEYS[S.pane][e.key];
+  if (paneKey) { e.preventDefault(); paneKey(); return; }
   let cmd = KEYS[e.key];
   if (!cmd && !inArticle) cmd = e.key === ' ' && e.shiftKey ? 'page-up' : OUTER_KEYS[e.key];
   if (!cmd) return;
@@ -484,6 +601,7 @@ const HANDLERS = {
 
 S.collapsed = new Set(store.get('ewv-rss-collapsed', []));
 renderList(false);
+setPane('list');
 if (wv) {
   wv.addEventListener('message', e => {
     const m = e.data;

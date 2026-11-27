@@ -22,6 +22,7 @@ let layer = null;
 let typed = '';
 
 function visible(el) {
+  if (el.closest && el.closest('[data-ewv-ui]')) return false;
   const r = el.getBoundingClientRect();
   if (r.width <= 0 || r.height <= 0) return false;
   if (r.bottom <= 0 || r.top >= window.innerHeight || r.right <= 0 || r.left >= window.innerWidth) return false;
@@ -76,6 +77,8 @@ function clear() {
   hints = [];
   typed = '';
 }
+
+globalThis.__ewvLinkHintsActive = () => layer !== null;
 
 function render() {
   for (const h of hints) {

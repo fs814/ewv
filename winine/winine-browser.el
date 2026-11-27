@@ -32,6 +32,8 @@ See https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/we
 (defvar-local eb//local-id nil "底层 webview 对应的 id")
 (defvar-local eb//local-frame nil "底层 webview 所属 parent HWND 对应的 emacs frame")
 (defvar-local eb//local-pinned nil "当前 tab 是否被 pin")
+(defvar-local eb//local-source-url nil
+  "Original URL/file path when shown via an internal wrapper such as `winine-pdf'.")
 (defvar-local eb//local-special nil
   "Non-nil when the webview shows a page of winine itself (the RSS reader), not a
 web page.  Such a buffer is left out of pins and saved sessions: reopening its
@@ -69,11 +71,16 @@ before its first page loads.  winine-plugins uses it to install its scripts.")
       (insert-file-contents eb//pin-file)
       (eval-buffer))))
 
+(defun eb//buffer-url (buf)
+  "Return the logical URL of browser buffer BUF."
+  (or (buffer-local-value 'eb//local-source-url buf)
+      (ent/webview-get-url (buffer-local-value 'eb//local-id buf))))
+
 (defun eb//save-pin-file()
   (setq eb//all-pinned-tabs
         (cl-loop for buf in (eb//tab-buffers)
                  if (buffer-local-value 'eb//local-pinned buf)
-                 collect (ent/webview-get-url (buffer-local-value 'eb//local-id buf))))
+                 collect (eb//buffer-url buf)))
   ;; This runs from `kill-emacs-hook', where an error stops Emacs from exiting
   ;; and asks the user what to do.  The user data dir only exists once a
   ;; webview has been created, so a session that never opened one (only the
@@ -112,9 +119,7 @@ before its first page loads.  winine-plugins uses it to install its scripts.")
 (defun eb//save-session ()
   "Record the URLs of the open tabs.  Runs from `kill-emacs-hook'."
   (let ((urls (delete "about:blank"
-                      (mapcar (lambda (buf)
-                                (ent/webview-get-url (buffer-local-value 'eb//local-id buf)))
-                              (eb//tab-buffers))))
+                      (mapcar #'eb//buffer-url (eb//tab-buffers))))
         (file (eb//session-file)))
     ;; As for the pin file: an error here would stop Emacs from exiting, and
     ;; the directory only exists once a webview has been created.
@@ -133,9 +138,7 @@ Tabs that are already open (reopened pinned tabs, say) are not duplicated."
                    (with-temp-buffer
                      (insert-file-contents (eb//session-file))
                      (ignore-errors (read (current-buffer))))))
-        (open (mapcar (lambda (buf)
-                        (ent/webview-get-url (buffer-local-value 'eb//local-id buf)))
-                      (eb//tab-buffers)))
+        (open (mapcar #'eb//buffer-url (eb//tab-buffers)))
         (count 0))
     (dolist (url urls)
       (when (and (stringp url) (not (member url open)))
@@ -166,11 +169,19 @@ Tabs that are already open (reopened pinned tabs, say) are not duplicated."
                          eb/color-scheme))))
     id))
 
+(defun eb//webview-in-use-p ()
+  "Non-nil if this Emacs has a live webview: a browser tab or another view
+that uses the browser profile, like the RSS reader."
+  (or eb//all-buffers
+      (cl-some (lambda (b) (buffer-local-value 'eb//local-id b)) (buffer-list))))
+
 (defun eb//check-user-data-dir ()
-  "Signal an error if another process holds the browser profile."
+  "Signal an error if another process holds the browser profile.
+The profile's lockfile also exists while a webview of this Emacs is open
+(e.g. the RSS reader, which is not a browser tab); that lock is ours."
   (when (and (file-exists-p (expand-file-name "lockfile" (eb//get-user-data-dir)))
-             (length= eb//all-buffers 0))
-    (user-error "User Data Dir %s is locked" (eb//get-user-data-dir))))
+             (not (eb//webview-in-use-p)))
+    (user-error "User Data Dir %s is locked (another Emacs uses it?)" (eb//get-user-data-dir))))
 
 (defun eb/focus-webpage ()
   (interactive)
@@ -269,12 +280,19 @@ Tabs that are already open (reopened pinned tabs, say) are not duplicated."
   (format "*winine-buffer-%d-%s*" id title))
 
 (defun eb//load (id url buffer)
-  (ent/webview-load id
-                    (eb//normalize-url url)
-                    (lambda (title url)
-                      (with-current-buffer buffer
-                        (rename-buffer (eb//format-title id title)))
-                      (switch-to-buffer buffer))))
+  (let* ((norm (eb//normalize-url url))
+         (pdf-url (and (fboundp 'winine-pdf-viewer-url)
+                       (winine-pdf-viewer-url norm)))
+         (target (or pdf-url norm)))
+    (with-current-buffer buffer
+      (setq-local eb//local-source-url (and pdf-url norm)))
+    (ent/webview-load id
+                      target
+                      (lambda (title _url)
+                        (when (buffer-live-p buffer)
+                          (with-current-buffer buffer
+                            (rename-buffer (eb//format-title id title) t))
+                          (switch-to-buffer buffer))))))
 
 (defun eb//on-new-window-requested(url features)
   (ec//print "eb new-window-requrest url = %S" url)
@@ -407,6 +425,17 @@ Tabs that are already open (reopened pinned tabs, say) are not duplicated."
     (user-error "Not an winine-browser buffer"))
   (ent/webview-eval-js eb//local-id js #'ignore))
 
+(defcustom eb/copy-prefix-delay 0.5
+  "Seconds to wait for `[' after `C-b' before paging up (Portal-style copy mode)."
+  :type 'number)
+
+(defun eb//post-scroll (key)
+  "Send a Portal-style scroll command KEY to the current buffer's webview."
+  (unless eb//local-id
+    (user-error "Not an winine-browser buffer"))
+  (ent/webview-post-web-message
+   eb//local-id (ec//json (list :type "winine-scroll" :key key))))
+
 (defun eb/reload ()
   "Reload the page."
   (interactive)
@@ -415,32 +444,109 @@ Tabs that are already open (reopened pinned tabs, say) are not duplicated."
 (defun eb/scroll-up ()
   "Scroll the page forward by almost a screen."
   (interactive)
-  (eb//js "window.scrollBy(0, window.innerHeight * 0.9)"))
+  (eb//post-scroll "page-down"))
 
 (defun eb/scroll-down ()
   "Scroll the page back by almost a screen."
   (interactive)
-  (eb//js "window.scrollBy(0, -window.innerHeight * 0.9)"))
+  (eb//post-scroll "page-up"))
 
 (defun eb/scroll-line-up ()
   "Scroll the page forward a little."
   (interactive)
-  (eb//js "window.scrollBy(0, 60)"))
+  (eb//post-scroll "j"))
 
 (defun eb/scroll-line-down ()
   "Scroll the page back a little."
   (interactive)
-  (eb//js "window.scrollBy(0, -60)"))
+  (eb//post-scroll "k"))
+
+(defun eb/portal-scroll-left ()
+  "Scroll the page or PDF left (Portal `h')."
+  (interactive)
+  (eb//post-scroll "h"))
+
+(defun eb/portal-scroll-down ()
+  "Scroll the page or PDF down (Portal `j')."
+  (interactive)
+  (eb//post-scroll "j"))
+
+(defun eb/portal-scroll-up ()
+  "Scroll the page or PDF up (Portal `k')."
+  (interactive)
+  (eb//post-scroll "k"))
+
+(defun eb/portal-scroll-right ()
+  "Scroll the page or PDF right (Portal `l')."
+  (interactive)
+  (eb//post-scroll "l"))
+
+(defun eb/page-forward ()
+  "Page down in the page or PDF (Portal `C-f')."
+  (interactive)
+  (eb//post-scroll "page-down"))
+
+(defun eb/page-backward ()
+  "Page up, or start Portal-style visual select if `[' follows `C-b'."
+  (interactive)
+  (let ((next (read-event nil nil eb/copy-prefix-delay)))
+    (if (eq next ?\[)
+        (eb/visual-select)
+      (when next (push (cons t next) unread-command-events))
+      (eb//post-scroll "page-up"))))
+
+(defun eb/visual-select (&optional mode)
+  "Enter Portal-style visual select (copy) mode in the page or PDF.
+Move with h/j/k/l, w/b, 0/$, C-f/C-b; press v/V to select, y to copy,
+or q / Esc / C-g to cancel."
+  (interactive)
+  (unless eb//local-id
+    (user-error "Not an winine-browser buffer"))
+  (ent/webview-focus eb//local-id)
+  (ent/webview-post-web-message
+   eb//local-id
+   (ec//json (if mode
+                 (list :type "winine-visual-select" :mode mode)
+               (list :type "winine-visual-select")))))
+
+(defun eb/visual-select-line ()
+  "Enter Portal-style line visual select mode in the page or PDF."
+  (interactive)
+  (eb/visual-select "line"))
+
+(defun eb/zoom-in ()
+  "Zoom in on the page or PDF."
+  (interactive)
+  (unless eb//local-id
+    (user-error "Not an winine-browser buffer"))
+  (ent/webview-post-web-message
+   eb//local-id (ec//json (list :type "winine-zoom" :action "in"))))
+
+(defun eb/zoom-out ()
+  "Zoom out on the page or PDF."
+  (interactive)
+  (unless eb//local-id
+    (user-error "Not an winine-browser buffer"))
+  (ent/webview-post-web-message
+   eb//local-id (ec//json (list :type "winine-zoom" :action "out"))))
+
+(defun eb/zoom-reset ()
+  "Reset zoom (fit width on PDFs)."
+  (interactive)
+  (unless eb//local-id
+    (user-error "Not an winine-browser buffer"))
+  (ent/webview-post-web-message
+   eb//local-id (ec//json (list :type "winine-zoom" :action "reset"))))
 
 (defun eb/scroll-to-top ()
   "Scroll to the top of the page."
   (interactive)
-  (eb//js "window.scrollTo(0, 0)"))
+  (eb//post-scroll "top"))
 
 (defun eb/scroll-to-bottom ()
   "Scroll to the bottom of the page."
   (interactive)
-  (eb//js "window.scrollTo(0, document.documentElement.scrollHeight)"))
+  (eb//post-scroll "bottom"))
 
 (defvar-local eb//find-string nil "The last string searched for in this page.")
 
@@ -481,11 +587,14 @@ The search wraps around.  Repeat with `winine-browser-find-next' and
          (message "Nothing is selected in the page"))))))
 
 (defun eb/copy-url ()
-  "Copy the URL of the page to the kill ring."
+  "Copy the URL of the page to the kill ring and system clipboard."
   (interactive)
-  (let ((url (ent/webview-get-url eb//local-id)))
+  (unless eb//local-id
+    (user-error "Not an winine-browser buffer"))
+  (let ((url (eb//buffer-url (current-buffer)))
+        (select-enable-clipboard t))
     (kill-new url)
-    (message "%s" url)))
+    (message "Copied URL: %s" url)))
 
 (defun eb/next-tab (&optional n)
   "Switch to the Nth next winine-browser buffer, in the order they were opened."
@@ -582,6 +691,20 @@ On `org-open-at-point-functions': returning nil leaves the link to Org."
     (define-key map (kbd "f") #'eb/load-new-file)
     (define-key map (kbd "r") #'eb/reload)
     (define-key map (kbd "w") #'eb/copy-url)
+    ;; Portal-style movement, visual selection, copy and zoom
+    (define-key map (kbd "h") #'eb/portal-scroll-left)
+    (define-key map (kbd "j") #'eb/portal-scroll-down)
+    (define-key map (kbd "k") #'eb/portal-scroll-up)
+    (define-key map (kbd "l") #'eb/portal-scroll-right)
+    (define-key map (kbd "C-f") #'eb/page-forward)
+    (define-key map (kbd "C-b") #'eb/page-backward)
+    (define-key map (kbd "v") #'eb/visual-select)
+    (define-key map (kbd "V") #'eb/visual-select-line)
+    (define-key map (kbd "y") #'eb/copy-selection)
+    (define-key map (kbd "+") #'eb/zoom-in)
+    (define-key map (kbd "=") #'eb/zoom-in)
+    (define-key map (kbd "-") #'eb/zoom-out)
+    (define-key map (kbd "0") #'eb/zoom-reset)
     (define-key map [remap revert-buffer] #'eb/reload)
     (define-key map [remap scroll-up-command] #'eb/scroll-up)
     (define-key map [remap scroll-down-command] #'eb/scroll-down)
@@ -599,6 +722,31 @@ On `org-open-at-point-functions': returning nil leaves the link to Org."
     (define-key map (kbd "C-c C-n") #'eb/next-tab)
     (define-key map (kbd "C-c C-p") #'eb/previous-tab)
     map))
+
+(with-eval-after-load 'evil
+  (declare-function evil-define-key "evil")
+  (evil-define-key '(normal motion insert visual replace emacs) eb/mode-map
+    (kbd "C-f") #'eb/page-forward
+    (kbd "C-b") #'eb/page-backward)
+  (evil-define-key '(normal motion) eb/mode-map
+    "h" #'eb/portal-scroll-left
+    "j" #'eb/portal-scroll-down
+    "k" #'eb/portal-scroll-up
+    "l" #'eb/portal-scroll-right
+    "v" #'eb/visual-select
+    "V" #'eb/visual-select-line
+    "y" #'eb/copy-selection
+    "i" #'eb/focus-webpage
+    "+" #'eb/zoom-in
+    "=" #'eb/zoom-in
+    "-" #'eb/zoom-out
+    "0" #'eb/zoom-reset
+    "G" #'eb/scroll-to-bottom
+    "gg" #'eb/scroll-to-top
+    "/" #'eb/find
+    "?" #'eb/find-previous
+    "n" #'eb/find-next
+    "N" #'eb/find-previous))
 
 (define-derived-mode eb/mode special-mode "WININE-Browser"
   (use-local-map eb/mode-map)

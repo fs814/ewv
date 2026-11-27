@@ -1,0 +1,513 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PDF</title>
+<style>
+  :root {
+    --bg: #2b2d30;
+    --bar-bg: rgba(30, 31, 34, 0.94);
+    --bar-fg: #e4e4e7;
+    --bar-border: rgba(255, 255, 255, 0.12);
+    --btn-hover: rgba(255, 255, 255, 0.12);
+    --scale-factor: 1;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #d4d4d8;
+      --bar-bg: rgba(244, 244, 245, 0.94);
+      --bar-fg: #18181b;
+      --bar-border: rgba(0, 0, 0, 0.12);
+      --btn-hover: rgba(0, 0, 0, 0.08);
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: var(--bg);
+    color: var(--bar-fg);
+    font: 13px/1.4 "Segoe UI", system-ui, sans-serif;
+    overflow: hidden;
+  }
+  #toolbar {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 34px;
+    z-index: 100;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 0 12px;
+    background: var(--bar-bg);
+    border-bottom: 1px solid var(--bar-border);
+    user-select: none;
+  }
+  #doc-title {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 500;
+  }
+  #page-info, #zoom-info {
+    font-variant-numeric: tabular-nums;
+    opacity: 0.85;
+  }
+  #toolbar button {
+    font: inherit;
+    color: inherit;
+    background: transparent;
+    border: 1px solid var(--bar-border);
+    border-radius: 4px;
+    padding: 2px 8px;
+    cursor: pointer;
+  }
+  #toolbar button:hover { background: var(--btn-hover); }
+  #viewer-container {
+    position: absolute;
+    top: 34px;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    overflow: auto;
+    padding: 12px 16px 32px;
+  }
+  #viewer {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+  }
+  #status {
+    margin: 48px auto;
+    font-size: 14px;
+    opacity: 0.85;
+  }
+  .page {
+    position: relative;
+    background: #fff;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+  .page canvas {
+    display: block;
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+  }
+  /* PDF.js TextLayer: transparent DOM spans aligned over the canvas so
+     native browser selection, Ctrl+F, selection-assistant, and Portal's
+     visual-select.js (C-b [, h/j/k/l/w/b/0/$, v/V, y) all work cleanly. */
+  .textLayer {
+    position: absolute;
+    text-align: initial;
+    inset: 0;
+    overflow: clip;
+    opacity: 1;
+    line-height: 1;
+    text-size-adjust: none;
+    forced-color-adjust: none;
+    transform-origin: 0 0;
+    z-index: 2;
+    user-select: text;
+    -webkit-user-select: text;
+  }
+  .textLayer :is(span, br) {
+    color: transparent;
+    position: absolute;
+    white-space: pre;
+    cursor: text;
+    transform-origin: 0% 0%;
+  }
+  .textLayer span.markedContent {
+    top: 0;
+    height: 0;
+  }
+  .textLayer .endOfContent {
+    display: block;
+    position: absolute;
+    inset: 100% 0 0;
+    z-index: 0;
+    cursor: default;
+    user-select: none;
+  }
+  .textLayer ::selection {
+    background: rgba(56, 132, 255, 0.36);
+  }
+  /* Clickable PDF link annotations (TOC, citations, cross-refs, URLs) so
+     clicking and `; p f` (link-hints.js) can follow PDF references. */
+  .annotationLayer {
+    position: absolute;
+    inset: 0;
+    z-index: 3;
+    pointer-events: none;
+  }
+  .annotationLayer a.pdf-link {
+    position: absolute;
+    display: block;
+    pointer-events: auto;
+    cursor: pointer;
+    border-radius: 2px;
+    transition: background 0.12s;
+  }
+  .annotationLayer a.pdf-link:hover {
+    background: rgba(56, 132, 255, 0.18);
+    outline: 1px solid rgba(56, 132, 255, 0.45);
+  }
+</style>
+</head>
+<body>
+<div id="toolbar" data-ewv-ui="" data-ewv-ignore-select="">
+  <span id="doc-title">PDF</span>
+  <span id="page-info"></span>
+  <button id="btn-zoom-out" title="Zoom out (-)">-</button>
+  <span id="zoom-info">100%</span>
+  <button id="btn-zoom-in" title="Zoom in (+)">+</button>
+  <button id="btn-zoom-fit" title="Fit width (0)">Fit</button>
+</div>
+<div id="viewer-container">
+  <div id="viewer">
+    <div id="status" data-ewv-ignore-select="">Loading PDF…</div>
+  </div>
+</div>
+
+<script type="module">
+import * as pdfjsLib from './pdfjs/pdf.min.mjs';
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = './pdfjs/pdf.worker.min.mjs';
+
+const params = new URLSearchParams(location.search);
+const fileId = params.get('file');
+const remoteUrl = params.get('url');
+const displayName = params.get('name') || 'PDF';
+
+document.title = displayName;
+document.getElementById('doc-title').textContent = displayName;
+
+const container = document.getElementById('viewer-container');
+const viewer = document.getElementById('viewer');
+const pageInfo = document.getElementById('page-info');
+const zoomInfo = document.getElementById('zoom-info');
+
+let pdfDoc = null;
+let scale = 1.0;
+let basePageWidth = 612;
+let pageSlots = [];   // { num, el, rendered, rendering, renderTask, textLayer, width, height }
+let observer = null;
+let renderGeneration = 0;
+
+function computeFitScale() {
+  const avail = Math.max(320, container.clientWidth - 40);
+  return Math.max(0.4, Math.min(3.5, avail / basePageWidth));
+}
+
+function updateZoomLabel() {
+  zoomInfo.textContent = Math.round(scale * 100) + '%';
+}
+
+function updatePageIndicator() {
+  if (!pdfDoc || !pageSlots.length) return;
+  const viewMid = container.scrollTop + container.clientHeight * 0.35;
+  let current = 1;
+  for (const slot of pageSlots) {
+    if (slot.el.offsetTop <= viewMid) current = slot.num;
+    else break;
+  }
+  pageInfo.textContent = `${current} / ${pdfDoc.numPages}`;
+}
+
+async function navigateDest(dest) {
+  if (!pdfDoc || !dest) return;
+  try {
+    const resolved = typeof dest === 'string' ? await pdfDoc.getDestination(dest) : dest;
+    if (!Array.isArray(resolved) || !resolved[0]) return;
+    const pageIndex = typeof resolved[0] === 'number'
+      ? resolved[0]
+      : await pdfDoc.getPageIndex(resolved[0]);
+    const slot = pageSlots[pageIndex];
+    if (!slot) return;
+    let offsetY = 0;
+    const fit = resolved[1] && resolved[1].name;
+    if ((fit === 'XYZ' || fit === 'FitH' || fit === 'FitBH') && typeof resolved[3] === 'number') {
+      const page = await pdfDoc.getPage(pageIndex + 1);
+      const vp = page.getViewport({ scale });
+      const pt = vp.convertToViewportPoint(0, resolved[3]);
+      offsetY = Math.max(0, Math.min(slot.el.offsetHeight, pt[1]));
+    }
+    container.scrollTo({ top: Math.max(0, slot.el.offsetTop + offsetY - 12), behavior: 'instant' });
+    updatePageIndicator();
+  } catch (err) {
+    console.error('PDF dest navigation error:', err);
+  }
+}
+
+async function renderSlot(slot, gen) {
+  if (!pdfDoc || slot.rendered || slot.rendering || gen !== renderGeneration) return;
+  slot.rendering = true;
+  try {
+    const page = await pdfDoc.getPage(slot.num);
+    if (gen !== renderGeneration) return;
+
+    const viewport = page.getViewport({ scale });
+    const dpr = window.devicePixelRatio || 1;
+
+    slot.el.style.width = Math.floor(viewport.width) + 'px';
+    slot.el.style.height = Math.floor(viewport.height) + 'px';
+    slot.el.textContent = '';
+
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.floor(viewport.width * dpr);
+    canvas.height = Math.floor(viewport.height * dpr);
+    slot.el.appendChild(canvas);
+
+    const ctx = canvas.getContext('2d');
+    const transform = dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : null;
+    const renderTask = page.render({ canvasContext: ctx, viewport, transform });
+    slot.renderTask = renderTask;
+    await renderTask.promise;
+    if (gen !== renderGeneration) return;
+
+    const textDiv = document.createElement('div');
+    textDiv.className = 'textLayer';
+    slot.el.appendChild(textDiv);
+
+    const textContent = await page.getTextContent();
+    if (gen !== renderGeneration) return;
+
+    const textLayer = new pdfjsLib.TextLayer({
+      textContentSource: textContent,
+      container: textDiv,
+      viewport,
+    });
+    slot.textLayer = textLayer;
+    await textLayer.render();
+    if (gen !== renderGeneration) return;
+
+    // Render PDF link annotations (internal cross-refs / TOC / external URLs)
+    // as real <a href> elements so link-hints (`; p f`) discovers and follows them.
+    const annotations = await page.getAnnotations({ intent: 'display' });
+    if (gen !== renderGeneration) return;
+    const links = annotations.filter(a => a.subtype === 'Link' && (a.url || a.dest));
+    if (links.length > 0) {
+      const annotLayer = document.createElement('div');
+      annotLayer.className = 'annotationLayer';
+      annotLayer.setAttribute('data-ewv-ignore-select', '');
+      for (const a of links) {
+        if (!Array.isArray(a.rect) || a.rect.length < 4) continue;
+        const rect = viewport.convertToViewportRectangle(a.rect);
+        const left = Math.min(rect[0], rect[2]);
+        const top = Math.min(rect[1], rect[3]);
+        const width = Math.abs(rect[2] - rect[0]);
+        const height = Math.abs(rect[3] - rect[1]);
+        if (width < 2 || height < 2) continue;
+        const link = document.createElement('a');
+        link.className = 'pdf-link';
+        link.style.left = left + 'px';
+        link.style.top = top + 'px';
+        link.style.width = width + 'px';
+        link.style.height = height + 'px';
+        if (a.url) {
+          link.href = a.url;
+          link.target = '_blank';
+          link.rel = 'noopener';
+          link.title = a.url;
+        } else {
+          link.href = '#';
+          link.addEventListener('click', async ev => {
+            ev.preventDefault();
+            await navigateDest(a.dest);
+          });
+        }
+        annotLayer.appendChild(link);
+      }
+      slot.el.appendChild(annotLayer);
+    }
+
+    slot.rendered = true;
+  } catch (err) {
+    if (err && err.name !== 'RenderingCancelledException') {
+      console.error('PDF page render error:', err);
+    }
+  } finally {
+    slot.rendering = false;
+  }
+}
+
+function unrenderSlot(slot) {
+  if (slot.renderTask) {
+    try { slot.renderTask.cancel(); } catch {}
+    slot.renderTask = null;
+  }
+  if (slot.textLayer) {
+    try { slot.textLayer.cancel(); } catch {}
+    slot.textLayer = null;
+  }
+  slot.rendered = false;
+  slot.rendering = false;
+  slot.el.textContent = '';
+}
+
+function pruneFarPages(centerNum) {
+  // Keep a generous window around the viewport rendered so visual selection
+  // across neighboring pages is instant while large PDFs stay light on RAM.
+  const keepRadius = 10;
+  for (const slot of pageSlots) {
+    if (slot.rendered && Math.abs(slot.num - centerNum) > keepRadius) {
+      unrenderSlot(slot);
+    }
+  }
+}
+
+async function rebuildLayout(newScale) {
+  if (!pdfDoc) return;
+  const ratio = container.scrollHeight > 0
+    ? container.scrollTop / container.scrollHeight
+    : 0;
+
+  renderGeneration++;
+  const gen = renderGeneration;
+  scale = Math.max(0.3, Math.min(4.0, newScale));
+  document.documentElement.style.setProperty('--scale-factor', String(scale));
+  updateZoomLabel();
+
+  if (observer) observer.disconnect();
+  for (const slot of pageSlots) unrenderSlot(slot);
+  viewer.textContent = '';
+  pageSlots = [];
+
+  const firstPage = await pdfDoc.getPage(1);
+  const firstVp = firstPage.getViewport({ scale });
+  const defaultW = Math.floor(firstVp.width);
+  const defaultH = Math.floor(firstVp.height);
+
+  for (let num = 1; num <= pdfDoc.numPages; num++) {
+    const el = document.createElement('div');
+    el.className = 'page';
+    el.dataset.pageNumber = String(num);
+    el.style.width = defaultW + 'px';
+    el.style.height = defaultH + 'px';
+    viewer.appendChild(el);
+    pageSlots.push({
+      num, el, rendered: false, rendering: false,
+      renderTask: null, textLayer: null,
+    });
+  }
+
+  observer = new IntersectionObserver(entries => {
+    let lastVisible = null;
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue;
+      const num = Number(entry.target.dataset.pageNumber);
+      const slot = pageSlots[num - 1];
+      if (slot) {
+        lastVisible = num;
+        renderSlot(slot, gen);
+      }
+    }
+    if (lastVisible !== null) pruneFarPages(lastVisible);
+  }, { root: container, rootMargin: '900px 0px' });
+
+  for (const slot of pageSlots) observer.observe(slot.el);
+
+  if (ratio > 0) {
+    container.scrollTop = Math.round(ratio * container.scrollHeight);
+  }
+  updatePageIndicator();
+}
+
+function zoomAction(action) {
+  if (!pdfDoc) return;
+  if (action === 'in') rebuildLayout(scale * 1.15);
+  else if (action === 'out') rebuildLayout(scale / 1.15);
+  else if (action === 'reset') rebuildLayout(computeFitScale());
+}
+
+globalThis.ewvPdfZoom = zoomAction;
+
+document.getElementById('btn-zoom-in').addEventListener('click', () => zoomAction('in'));
+document.getElementById('btn-zoom-out').addEventListener('click', () => zoomAction('out'));
+document.getElementById('btn-zoom-fit').addEventListener('click', () => zoomAction('reset'));
+container.addEventListener('scroll', updatePageIndicator, { passive: true });
+
+// Extra Vim/Portal reading keys in the PDF viewer (outside visual-select mode,
+// which captures its own keys in portal-keys.js).
+let pendingG = false;
+let pendingGTimer = null;
+window.addEventListener('keydown', e => {
+  if (!e.isTrusted || globalThis.endEwvVisualSelection) return;
+  if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+
+  if (pendingG) {
+    pendingG = false;
+    clearTimeout(pendingGTimer);
+    if (e.key === 'g') {
+      e.preventDefault();
+      globalThis.ewvPortalScroll?.('top');
+      return;
+    }
+  }
+
+  if (e.key === 'g') {
+    pendingG = true;
+    pendingGTimer = setTimeout(() => { pendingG = false; }, 500);
+    return;
+  }
+  if (e.key === 'G') {
+    e.preventDefault();
+    globalThis.ewvPortalScroll?.('bottom');
+  } else if (e.key === '+' || e.key === '=') {
+    e.preventDefault();
+    zoomAction('in');
+  } else if (e.key === '-') {
+    e.preventDefault();
+    zoomAction('out');
+  } else if (e.key === '0') {
+    e.preventDefault();
+    zoomAction('reset');
+  } else if (e.key === 'v') {
+    e.preventDefault();
+    globalThis.ewvStartVisualSelect?.('char');
+  } else if (e.key === 'V') {
+    e.preventDefault();
+    globalThis.ewvStartVisualSelect?.('line');
+  }
+});
+
+async function loadPdf() {
+  const src = fileId ? `./file/${encodeURIComponent(fileId)}` : remoteUrl;
+  if (!src) {
+    document.getElementById('status').textContent = 'No PDF source specified.';
+    return;
+  }
+  try {
+    const task = pdfjsLib.getDocument({
+      url: src,
+      cMapUrl: './pdfjs/cmaps/',
+      cMapPacked: true,
+      standardFontDataUrl: './pdfjs/standard_fonts/',
+    });
+    pdfDoc = await task.promise;
+    const first = await pdfDoc.getPage(1);
+    basePageWidth = first.getViewport({ scale: 1.0 }).width || 612;
+    await rebuildLayout(computeFitScale());
+  } catch (err) {
+    viewer.textContent = '';
+    const msg = document.createElement('div');
+    msg.id = 'status';
+    msg.textContent = 'Failed to load PDF: ' + (err && err.message ? err.message : String(err));
+    viewer.appendChild(msg);
+  }
+}
+
+loadPdf();
+</script>
+</body>
+</html>
