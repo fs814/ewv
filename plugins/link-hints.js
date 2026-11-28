@@ -21,11 +21,27 @@ let hints = [];        // { label, el, tag }
 let layer = null;
 let typed = '';
 
-function visible(el) {
-  if (el.closest && el.closest('[data-ewv-ui]')) return false;
+function firstVisibleRect(el) {
+  if (el.closest && el.closest('[data-ewv-ui]')) return null;
+  if (el.getClientRects) {
+    const rects = el.getClientRects();
+    for (let i = 0; i < rects.length; i++) {
+      const r = rects[i];
+      if (r.width > 0 && r.height > 0 &&
+          r.bottom > 0 && r.top < window.innerHeight &&
+          r.right > 0 && r.left < window.innerWidth) {
+        return r;
+      }
+    }
+  }
   const r = el.getBoundingClientRect();
-  if (r.width <= 0 || r.height <= 0) return false;
-  if (r.bottom <= 0 || r.top >= window.innerHeight || r.right <= 0 || r.left >= window.innerWidth) return false;
+  if (r.width <= 0 || r.height <= 0) return null;
+  if (r.bottom <= 0 || r.top >= window.innerHeight || r.right <= 0 || r.left >= window.innerWidth) return null;
+  return r;
+}
+
+function visible(el) {
+  if (!firstVisibleRect(el)) return false;
   const style = window.getComputedStyle(el);
   return style.display !== 'none' && style.visibility !== 'hidden' &&
          style.opacity !== '0' && style.pointerEvents !== 'none';
@@ -49,16 +65,34 @@ function show() {
   const targets = [...document.querySelectorAll(SELECTOR)].filter(visible);
   if (targets.length === 0) return;
   const labels = makeLabels(targets.length);
+  // Counteract CSS zoom on <html> (set by ewv-browser-zoom-in/out) and calibrate
+  // the fixed overlay origin/scale so hints land on exact element coordinates.
+  const rootZoom = parseFloat(window.getComputedStyle(document.documentElement).zoom) || 1;
   layer = document.createElement('div');
   layer.setAttribute('data-ewv-ui', '');
-  Object.assign(layer.style, { position: 'absolute', left: '0', top: '0', zIndex: '2147483647', pointerEvents: 'none' });
+  Object.assign(layer.style, {
+    position: 'fixed', left: '0', top: '0', width: '0', height: '0',
+    zoom: String(1 / rootZoom), zIndex: '2147483647', pointerEvents: 'none',
+  });
+  const probe = document.createElement('div');
+  Object.assign(probe.style, { position: 'absolute', left: '0', top: '0', width: '100px', height: '100px' });
+  layer.appendChild(probe);
+  document.documentElement.appendChild(layer);
+  const pr = probe.getBoundingClientRect();
+  const scaleX = pr.width > 0 ? pr.width / 100 : 1;
+  const scaleY = pr.height > 0 ? pr.height / 100 : 1;
+  probe.remove();
+
   targets.forEach((el, i) => {
-    const r = el.getBoundingClientRect();
+    const r = firstVisibleRect(el);
+    if (!r) return;
     const tag = document.createElement('div');
+    const x = Math.max(0, Math.min(window.innerWidth - 16, r.left));
+    const y = Math.max(0, Math.min(window.innerHeight - 16, r.top));
     Object.assign(tag.style, {
       position: 'absolute',
-      left: (window.scrollX + Math.max(0, r.left)) + 'px',
-      top: (window.scrollY + Math.max(0, r.top)) + 'px',
+      left: ((x - pr.left) / scaleX) + 'px',
+      top: ((y - pr.top) / scaleY) + 'px',
       background: '#ffeb3b', color: '#000', font: 'bold 12px/1.2 Consolas, monospace',
       padding: '1px 4px', borderRadius: '3px', border: '1px solid #f57f17',
       boxShadow: '0 2px 4px rgba(0,0,0,.2)', whiteSpace: 'nowrap', textTransform: 'none', letterSpacing: '0',
@@ -66,7 +100,6 @@ function show() {
     layer.appendChild(tag);
     hints.push({ label: labels[i], el, tag });
   });
-  document.documentElement.appendChild(layer);
   typed = '';
   render();
 }
@@ -79,6 +112,7 @@ function clear() {
 }
 
 globalThis.__ewvLinkHintsActive = () => layer !== null;
+globalThis.__ewvClearLinkHints = clear;
 
 function render() {
   for (const h of hints) {

@@ -321,6 +321,8 @@ function startVisualSelect(initialMode) {
 
   function drawCursor(keepInView) {
     updateHud();
+    const rootZoom = parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
+    hud.style.zoom = String(1 / rootZoom);
     const rect = focusCaretRect(selection);
     if (keepInView && rect) {
       ensureCaretVisible(rect);
@@ -330,6 +332,7 @@ function startVisualSelect(initialMode) {
       cursor.remove();
       return;
     }
+    cursor.style.zoom = String(1 / rootZoom);
     cursor.style.left = r.left + 'px';
     cursor.style.top = r.top + 'px';
     cursor.style.height = Math.max(12, r.height) + 'px';
@@ -555,6 +558,9 @@ if (webview) {
     } else if (m.type === `${PREFIX}-visual-select`) {
       startVisualSelect(m.mode);
     } else if (m.type === `${PREFIX}-zoom` && typeof m.action === 'string') {
+      if (typeof globalThis.__ewvClearLinkHints === 'function') {
+        globalThis.__ewvClearLinkHints();
+      }
       if (typeof globalThis.ewvPdfZoom === 'function') {
         globalThis.ewvPdfZoom(m.action);
       } else {

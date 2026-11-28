@@ -82,7 +82,7 @@ function build() {
   if (!host) {
     host = el('div');
     host.setAttribute('data-winine-ui', '');
-    Object.assign(host.style, { position: 'absolute', left: '0', top: '0', width: '0', height: '0', zIndex: '2147483647' });
+    Object.assign(host.style, { position: 'fixed', left: '0', top: '0', width: '0', height: '0', zIndex: '2147483647' });
     root = host.attachShadow({ mode: 'closed' });
     const sheet = new CSSStyleSheet();
     sheet.replaceSync(STYLE);
@@ -112,13 +112,15 @@ function build() {
   return true;
 }
 
-// Show ELEMENT with its top left corner at page coordinates X, Y, moved as
-// needed to stay inside the viewport.
+// Show ELEMENT with its top left corner at viewport coordinates X, Y, moved as
+// needed to stay inside the viewport (compensating for CSS zoom on <html>).
 function place(element, x, y, flipY) {
+  const rootZoom = parseFloat(window.getComputedStyle(document.documentElement).zoom) || 1;
+  if (host) host.style.zoom = String(1 / rootZoom);
   element.classList.add('on');
   const w = element.offsetWidth, h = element.offsetHeight;
-  const minX = window.scrollX + 8, maxX = window.scrollX + document.documentElement.clientWidth - w - 8;
-  const minY = window.scrollY + 8, maxY = window.scrollY + window.innerHeight - h - 8;
+  const minX = 8, maxX = Math.max(minX, window.innerWidth - w - 8);
+  const minY = 8, maxY = Math.max(minY, window.innerHeight - h - 8);
   if (y > maxY && flipY !== undefined) y = flipY - h;
   element.style.left = Math.max(minX, Math.min(x, maxX)) + 'px';
   element.style.top = Math.max(minY, Math.min(y, maxY)) + 'px';
@@ -171,8 +173,8 @@ function openPanel(kind) {
   input.style.display = kind === 'ask' ? '' : 'none';
   input.value = '';
   if (kind === 'ask') log.append(el('div', 'quote', text.slice(0, 400)));
-  const below = window.scrollY + rect.bottom + 10;
-  place(panel, window.scrollX + rect.left, below, window.scrollY + rect.top - 10);
+  const below = rect.bottom + 10;
+  place(panel, rect.left, below, rect.top - 10);
   if (kind === 'translate') request(); else input.focus();
 }
 
@@ -207,7 +209,7 @@ const fromUs = e => host !== null && e.target === host;
 
 window.addEventListener('mouseup', e => {
   if (fromUs(e)) return;
-  mouse = { x: e.pageX, y: e.pageY };
+  mouse = { x: e.clientX, y: e.clientY };
   setTimeout(() => {
     const selection = window.getSelection();
     const selected = selection && selection.rangeCount > 0 ? selection.toString().trim() : '';
